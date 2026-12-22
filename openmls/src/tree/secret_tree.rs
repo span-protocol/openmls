@@ -638,6 +638,29 @@ impl SecretTree {
         }
     }
 
+    /// Skips our own ratchet ahead to `generation`.
+    #[cfg(feature = "virtual-clients-draft")]
+    pub(crate) fn skip_own_generations(
+        &mut self,
+        ciphersuite: Ciphersuite,
+        crypto: &impl OpenMlsCrypto,
+        secret_type: SecretType,
+        generation: Generation,
+        configuration: &SenderRatchetConfiguration,
+    ) -> Result<(), SecretTreeError> {
+        if self.ratchet_opt(self.own_index, secret_type)?.is_none() {
+            self.initialize_sender_ratchets(ciphersuite, crypto, self.own_index)?;
+        }
+        match self.ratchet_mut(self.own_index, secret_type)? {
+            SenderRatchet::DualUse(dual_ratchet) => {
+                dual_ratchet.skip_to(ciphersuite, crypto, generation, configuration)
+            }
+            SenderRatchet::EncryptionRatchet(_) | SenderRatchet::DecryptionRatchet(_) => {
+                Err(SecretTreeError::RatchetTypeError)
+            }
+        }
+    }
+
     #[cfg(feature = "virtual-clients-draft")]
     pub(crate) fn delete_own_secret_for_generation(
         &mut self,

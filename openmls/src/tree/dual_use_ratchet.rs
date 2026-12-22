@@ -164,6 +164,33 @@ impl DualUseRatchet {
         Ok((generation, ratchet_secrets))
     }
 
+    /// Moves the head forward to `generation`, so that it is the next one used
+    /// for encryption. The skipped secrets are retained for decryption, as if
+    /// a later message had been received. No-op if the head is already there.
+    pub(crate) fn skip_to(
+        &mut self,
+        ciphersuite: Ciphersuite,
+        crypto: &impl OpenMlsCrypto,
+        generation: Generation,
+        configuration: &SenderRatchetConfiguration,
+    ) -> Result<(), SecretTreeError> {
+        let head = self.generation();
+        if generation.saturating_sub(head) > configuration.maximum_forward_distance() {
+            return Err(SecretTreeError::TooDistantInTheFuture);
+        }
+        for skipped in head..generation {
+            let (_, secrets) = self.ratchet_head.ratchet_forward(crypto, ciphersuite)?;
+            self.past_secrets.insert(
+                skipped,
+                DualUsePastSecret::RetainedForDecryption(RetainedDecryptionSecret::Available(
+                    secrets,
+                )),
+            );
+        }
+        self.prune_past_secrets(configuration);
+        Ok(())
+    }
+
     /// Returns the secret for decrypting `generation` without changing the
     /// ratchet. If the secret is [`DecryptionSecret::Available`], also returns
     /// the change that [`Self::consume`] applies to mark the generation as
