@@ -90,6 +90,17 @@ impl StagedTreeSyncDiff {
         (self.diff, self.new_tree_hash)
     }
 
+    /// Returns an iterator over the non-blank leaves after a merge with the
+    /// diff, ordered by index.
+    pub(crate) fn full_leaves<'a>(
+        &'a self,
+        original_tree: &'a ABinaryTree<TreeSyncLeafNode, TreeSyncParentNode>,
+    ) -> impl Iterator<Item = (LeafNodeIndex, &'a LeafNode)> {
+        self.diff
+            .leaves(original_tree)
+            .filter_map(|(index, leaf)| Some((index, leaf.node().as_ref()?)))
+    }
+
     /// Export the staged [`RatchetTree`]
     pub(crate) fn export_ratchet_tree(
         &self,

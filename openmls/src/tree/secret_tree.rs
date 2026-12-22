@@ -177,15 +177,135 @@ pub(crate) struct SecretTreeNode {
     pub(crate) secret: Secret,
 }
 
+/// Only the populated positions of a tree level with `len` positions.
+///
+/// It is serialized as one `Option` for every position, which is how earlier
+/// versions stored it. [`populated`] is a smaller format without the empty
+/// positions.
+#[cfg_attr(any(feature = "test-utils", test), derive(PartialEq, Clone))]
+#[cfg_attr(any(feature = "crypto-debug", test), derive(Debug))]
+struct Sparse<T> {
+    len: usize,
+    // Sorted by position.
+    items: Vec<(usize, T)>,
+}
+
+impl<T: Serialize> Serialize for Sparse<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+
+        let mut seq = serializer.serialize_seq(Some(self.len))?;
+        let mut items = self.items.iter().peekable();
+        for position in 0..self.len {
+            let item = items.next_if(|(at, _)| *at == position);
+            seq.serialize_element(&item.map(|(_, item)| item))?;
+        }
+        seq.end()
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Sparse<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let all = Vec::<Option<T>>::deserialize(deserializer)?;
+        Ok(Self {
+            len: all.len(),
+            items: all
+                .into_iter()
+                .enumerate()
+                .filter_map(|(position, item)| Some((position, item?)))
+                .collect(),
+        })
+    }
+}
+
+/// Serializes a [`Sparse`] without its empty positions.
+mod populated {
+    use super::*;
+
+    pub(super) fn serialize<T: Serialize, S: serde::Serializer>(
+        sparse: &Sparse<T>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        (sparse.len, &sparse.items).serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Sparse<T>, D::Error> {
+        let (len, items) = <(usize, Vec<(usize, T)>)>::deserialize(deserializer)?;
+        let sorted = items.windows(2).all(|pair| pair[0].0 < pair[1].0);
+        if !sorted || items.last().is_some_and(|(position, _)| *position >= len) {
+            return Err(serde::de::Error::custom("invalid position in secret tree"));
+        }
+        Ok(Sparse { len, items })
+    }
+}
+
+/// Stores a [`SecretTree`] without its empty positions.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "SecretTree")]
+pub(crate) struct CompactSecretTree {
+    own_index: LeafNodeIndex,
+    #[serde(with = "populated")]
+    leaf_nodes: Sparse<SecretTreeNode>,
+    #[serde(with = "populated")]
+    parent_nodes: Sparse<SecretTreeNode>,
+    #[serde(with = "populated")]
+    handshake_sender_ratchets: Sparse<SenderRatchet>,
+    #[serde(with = "populated")]
+    application_sender_ratchets: Sparse<SenderRatchet>,
+    size: TreeSize,
+}
+
+impl<T> Sparse<T> {
+    fn new(len: usize) -> Self {
+        Self {
+            len,
+            items: Vec::new(),
+        }
+    }
+
+    fn find(&self, index: usize) -> Result<usize, usize> {
+        self.items.binary_search_by_key(&index, |(i, _)| *i)
+    }
+
+    fn get(&self, index: usize) -> Result<Option<&T>, SecretTreeError> {
+        if index >= self.len {
+            return Err(SecretTreeError::IndexOutOfBounds);
+        }
+        Ok(self.find(index).ok().map(|at| &self.items[at].1))
+    }
+
+    fn get_mut(&mut self, index: usize) -> Option<&mut T> {
+        let at = self.find(index).ok()?;
+        Some(&mut self.items[at].1)
+    }
+
+    fn set(&mut self, index: usize, item: Option<T>) -> Result<(), SecretTreeError> {
+        if index >= self.len {
+            return Err(SecretTreeError::IndexOutOfBounds);
+        }
+        match (self.find(index), item) {
+            (Ok(at), Some(item)) => self.items[at].1 = item,
+            (Ok(at), None) => {
+                self.items.remove(at);
+            }
+            (Err(at), Some(item)) => self.items.insert(at, (index, item)),
+            (Err(_), None) => {}
+        }
+        Ok(())
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[cfg_attr(any(feature = "test-utils", test), derive(PartialEq, Clone))]
 #[cfg_attr(any(feature = "crypto-debug", test), derive(Debug))]
 pub(crate) struct SecretTree {
     own_index: LeafNodeIndex,
-    leaf_nodes: Vec<Option<SecretTreeNode>>,
-    parent_nodes: Vec<Option<SecretTreeNode>>,
-    handshake_sender_ratchets: Vec<Option<SenderRatchet>>,
-    application_sender_ratchets: Vec<Option<SenderRatchet>>,
+    leaf_nodes: Sparse<SecretTreeNode>,
+    parent_nodes: Sparse<SecretTreeNode>,
+    handshake_sender_ratchets: Sparse<SenderRatchet>,
+    application_sender_ratchets: Sparse<SenderRatchet>,
     size: TreeSize,
 }
 
@@ -200,11 +320,10 @@ impl SecretTree {
         own_index: LeafNodeIndex,
     ) -> Self {
         let leaf_count = size.leaf_count() as usize;
-        let leaf_nodes = std::iter::repeat_with(|| None).take(leaf_count).collect();
-        let parent_nodes = std::iter::repeat_with(|| None).take(leaf_count).collect();
-        let handshake_sender_ratchets = std::iter::repeat_with(|| None).take(leaf_count).collect();
-        let application_sender_ratchets =
-            std::iter::repeat_with(|| None).take(leaf_count).collect();
+        let leaf_nodes = Sparse::new(leaf_count);
+        let parent_nodes = Sparse::new(leaf_count);
+        let handshake_sender_ratchets = Sparse::new(leaf_count);
+        let application_sender_ratchets = Sparse::new(leaf_count);
 
         let mut secret_tree = SecretTree {
             own_index,
@@ -372,14 +491,10 @@ impl SecretTree {
             )
         };
 
-        *self
-            .handshake_sender_ratchets
-            .get_mut(index.usize())
-            .ok_or(SecretTreeError::IndexOutOfBounds)? = Some(handshake_sender_ratchet);
-        *self
-            .application_sender_ratchets
-            .get_mut(index.usize())
-            .ok_or(SecretTreeError::IndexOutOfBounds)? = Some(application_sender_ratchet);
+        self.handshake_sender_ratchets
+            .set(index.usize(), Some(handshake_sender_ratchet))?;
+        self.application_sender_ratchets
+            .set(index.usize(), Some(application_sender_ratchet))?;
 
         // Delete leaf node
         self.set_node(index.into(), None)
@@ -553,7 +668,6 @@ impl SecretTree {
         };
         sender_ratchets
             .get_mut(index.usize())
-            .and_then(|r| r.as_mut())
             .ok_or(SecretTreeError::IndexOutOfBounds)
     }
 
@@ -567,10 +681,7 @@ impl SecretTree {
             SecretType::HandshakeSecret => &self.handshake_sender_ratchets,
             SecretType::ApplicationSecret => &self.application_sender_ratchets,
         };
-        match sender_ratchets.get(index.usize()) {
-            Some(sender_ratchet_option) => Ok(sender_ratchet_option.as_ref()),
-            None => Err(SecretTreeError::IndexOutOfBounds),
-        }
+        sender_ratchets.get(index.usize())
     }
 
     /// Derives the secrets for the child nodes in a SecretTree and blanks the
@@ -632,16 +743,8 @@ impl SecretTree {
 
     fn get_node(&self, index: TreeNodeIndex) -> Result<Option<&SecretTreeNode>, SecretTreeError> {
         match index {
-            TreeNodeIndex::Leaf(leaf_index) => Ok(self
-                .leaf_nodes
-                .get(leaf_index.usize())
-                .ok_or(SecretTreeError::IndexOutOfBounds)?
-                .as_ref()),
-            TreeNodeIndex::Parent(parent_index) => Ok(self
-                .parent_nodes
-                .get(parent_index.usize())
-                .ok_or(SecretTreeError::IndexOutOfBounds)?
-                .as_ref()),
+            TreeNodeIndex::Leaf(leaf_index) => self.leaf_nodes.get(leaf_index.usize()),
+            TreeNodeIndex::Parent(parent_index) => self.parent_nodes.get(parent_index.usize()),
         }
     }
 
@@ -651,19 +754,10 @@ impl SecretTree {
         node: Option<SecretTreeNode>,
     ) -> Result<(), SecretTreeError> {
         match index {
-            TreeNodeIndex::Leaf(leaf_index) => {
-                *self
-                    .leaf_nodes
-                    .get_mut(leaf_index.usize())
-                    .ok_or(SecretTreeError::IndexOutOfBounds)? = node;
-            }
+            TreeNodeIndex::Leaf(leaf_index) => self.leaf_nodes.set(leaf_index.usize(), node),
             TreeNodeIndex::Parent(parent_index) => {
-                *self
-                    .parent_nodes
-                    .get_mut(parent_index.usize())
-                    .ok_or(SecretTreeError::IndexOutOfBounds)? = node;
+                self.parent_nodes.set(parent_index.usize(), node)
             }
         }
-        Ok(())
     }
 }
