@@ -4798,3 +4798,43 @@ fn epoch_keys_deleted_after_failed_previous_epoch_cleanup() {
         "previous epoch key pairs survive MlsGroup::delete after a failed merge cleanup"
     );
 }
+
+/// Skipping generations stores the group once, and not at all if there is
+/// nothing to skip. If storing fails, the stored group is still usable.
+#[cfg(feature = "virtual-clients-draft")]
+#[openmls_test]
+fn skipping_generations_stores_only_changes() {
+    let provider = &Provider::default();
+    let (mut group, _credential, signer, _pk) = setup_alice_group(ciphersuite, provider);
+    let failing_storage = TestStorageProvider {
+        delegate: provider.storage(),
+        errors: RefCell::new(HashMap::from([(
+            "write_message_secrets",
+            vec![TestStorageError::Injected("write message secrets")],
+        )])),
+    };
+    let failing_provider = TestProvider {
+        storage: &failing_storage,
+        crypto: provider.crypto(),
+    };
+
+    // Any write would fail.
+    group
+        .skip_application_generations(&failing_provider, 0)
+        .unwrap();
+    assert_eq!(
+        group
+            .skip_application_generations(&failing_provider, 3)
+            .unwrap_err(),
+        CreateMessageError::StorageError(TestStorageError::Injected("write message secrets"))
+    );
+
+    let mut group = MlsGroup::load(provider.storage(), group.group_id())
+        .unwrap()
+        .unwrap();
+    group.skip_application_generations(provider, 3).unwrap();
+    let sent = group
+        .create_unconfirmed_message(provider, &signer, b"after the gap")
+        .unwrap();
+    assert_eq!(sent.generation, 3);
+}
