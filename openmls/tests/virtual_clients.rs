@@ -4153,6 +4153,77 @@ fn old_unconfirmed_own_message_survives_later_confirmations() {
     assert_eq!(first_message.as_slice(), msg.into_bytes().as_slice());
 }
 
+/// A sibling that has not processed earlier messages skips the generations
+/// they used. It can still read them afterwards, and only skips so far.
+#[test]
+fn skipping_generations_keeps_sibling_messages_readable() {
+    let config = MlsGroupJoinConfig::builder()
+        .wire_format_policy(PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+        .sender_ratchet_configuration(SenderRatchetConfiguration::new(2, 10))
+        .build();
+    let VcSiblingPair {
+        alice_a_provider,
+        alice_b_provider,
+        vc_signer,
+        mut alice_a_main,
+        mut alice_b_main,
+    } = vc_sibling_pair(config);
+
+    let mut missed = Vec::new();
+    for i in 0..3u8 {
+        let sent = alice_a_main
+            .create_unconfirmed_message(&alice_a_provider, &vc_signer, &[i])
+            .unwrap();
+        assert_eq!(sent.generation, u32::from(i));
+        missed.push(sent.message.into_protocol_message().unwrap());
+    }
+
+    alice_b_main
+        .skip_application_generations(&alice_b_provider, 3)
+        .unwrap();
+    // The skip is stored, and skipping backwards changes nothing.
+    let mut alice_b_main = MlsGroup::load(alice_b_provider.storage(), alice_b_main.group_id())
+        .unwrap()
+        .unwrap();
+    alice_b_main
+        .skip_application_generations(&alice_b_provider, 1)
+        .unwrap();
+    let sent = alice_b_main
+        .create_unconfirmed_message(&alice_b_provider, &vc_signer, b"after the gap")
+        .unwrap();
+    assert_eq!(sent.generation, 3);
+    let processed = alice_a_main
+        .process_message(
+            &alice_a_provider,
+            sent.message.into_protocol_message().unwrap(),
+        )
+        .unwrap();
+    expect_application_message(processed, b"after the gap");
+
+    // The tolerance of two keeps the two latest skipped secrets.
+    for (i, message) in missed.into_iter().enumerate() {
+        let result = alice_b_main.process_message(&alice_b_provider, message);
+        if i == 0 {
+            assert!(matches!(
+                result.unwrap_err(),
+                ProcessMessageError::ValidationError(ValidationError::UnableToDecrypt(
+                    MessageDecryptionError::SecretTreeError(SecretTreeError::TooDistantInThePast),
+                ))
+            ));
+        } else {
+            expect_application_message(result.unwrap(), &[i as u8]);
+        }
+    }
+
+    // The head is at 4, so 14 is the furthest it may skip to.
+    alice_b_main
+        .skip_application_generations(&alice_b_provider, 15)
+        .expect_err("skipped further than the maximum forward distance");
+    alice_b_main
+        .skip_application_generations(&alice_b_provider, 14)
+        .unwrap();
+}
+
 /// End-to-end recipient-side reuse-guard inversion across two sibling
 /// emulators. The receiving sibling is a genuinely separate client: it joins
 /// the emulation group and resyncs into the higher-level group via an
