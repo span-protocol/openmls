@@ -306,11 +306,50 @@ fn is_expected_schema_diff(path: &str) -> bool {
                 || path.ends_with(".vc_derivation_epoch_id")))
 }
 
+/// Rewrite a message secrets store from the compact layout to the one of earlier
+/// versions, so that its contents can be compared.
+fn expand_message_secrets_store(store: &mut serde_json::Value) {
+    use serde_json::{json, Value};
+
+    if store["max_epochs"] != json!(u64::MAX) {
+        return;
+    }
+
+    fn expand(message_secrets: &mut Value) {
+        for level in [
+            "leaf_nodes",
+            "parent_nodes",
+            "handshake_sender_ratchets",
+            "application_sender_ratchets",
+        ] {
+            let level = &mut message_secrets["secret_tree"][level];
+            let len = level[0].as_u64().expect("no length") as usize;
+            let mut all = vec![Value::Null; len];
+            for item in level[1].as_array().expect("no items") {
+                all[item[0].as_u64().expect("no position") as usize] = item[1].clone();
+            }
+            *level = Value::Array(all);
+        }
+    }
+
+    expand(&mut store["message_secrets"]);
+    let mut past = store["past_epoch_trees"].take();
+    for tree in past["past_epoch_trees"].as_array_mut().expect("no trees") {
+        expand(&mut tree["message_secrets"]);
+    }
+    // Migrated epochs keep their member lists.
+    assert_eq!(past["former_members"], json!([]));
+    store["max_epochs"] = past["max_epochs"].take();
+    store["past_epoch_trees"] = past["past_epoch_trees"].take();
+}
+
 /// Check that a migrated GroupMigration bundle matches the exported one,
 /// field-by-field ignoring the expected differences.
 fn assert_bundle_preserved(before: &serde_json::Value, after: &serde_json::Value) {
+    let mut after = after.clone();
+    expand_message_secrets_store(&mut after["group"]["message_secrets_store"]);
     let mut diffs = Vec::new();
-    diff_json("$", before, after, &mut diffs);
+    diff_json("$", before, &after, &mut diffs);
     let unexpected: Vec<_> = diffs
         .iter()
         .filter(|(path, _)| !is_expected_schema_diff(path))

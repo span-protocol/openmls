@@ -24,6 +24,19 @@ pub(crate) struct MessageSecrets {
     added_at: Option<SystemTime>,
 }
 
+/// Stores [`MessageSecrets`] without the empty positions of the secret tree.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "MessageSecrets")]
+pub(crate) struct CompactMessageSecrets {
+    sender_data_secret: SenderDataSecret,
+    membership_key: MembershipKey,
+    confirmation_key: ConfirmationKey,
+    serialized_context: Vec<u8>,
+    #[serde(with = "crate::tree::secret_tree::CompactSecretTree")]
+    secret_tree: SecretTree,
+    added_at: Option<SystemTime>,
+}
+
 #[cfg(not(feature = "crypto-debug"))]
 impl core::fmt::Debug for MessageSecrets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
