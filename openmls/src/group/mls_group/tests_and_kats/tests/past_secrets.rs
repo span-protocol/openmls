@@ -19,7 +19,15 @@
 //! Additional tests for the message secrets store:
 //! - `test_secret_tree_store()`
 //! - `test_empty_secret_tree_store()`
+//!
+//! Tests for the members of past epochs:
+//! - `past_members_after_leaf_reuse()`
+//!     - messages from a removed member are credited to them after their leaf is reused
+//! - `refresh_stores_no_members()`
+//! - `past_epoch_size_grows_with_tree_depth()`
+//! - `earlier_storage_format_is_readable()`
 
+use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::signatures::Signer;
 
 use crate::{
@@ -406,7 +414,7 @@ fn setup_tree_store_with_timestamps<Provider: OpenMlsProvider>(
             None => message_secrets.without_timestamp(),
         };
 
-        message_secrets_store.add_past_epoch_tree(epoch as u64, message_secrets, Vec::new());
+        message_secrets_store.add_past_epoch_tree(epoch as u64, message_secrets);
     }
 
     message_secrets_store
@@ -787,7 +795,6 @@ fn test_secret_tree_store() {
         0,
         MessageSecrets::random(ciphersuite, provider.crypto(), LeafNodeIndex::new(0))
             .with_timestamp(SystemTime::now()),
-        Vec::new(),
     );
 
     // Make sure we can access the message secrets we just stored
@@ -799,7 +806,6 @@ fn test_secret_tree_store() {
             i,
             MessageSecrets::random(ciphersuite, provider.crypto(), LeafNodeIndex::new(0))
                 .with_timestamp(SystemTime::now()),
-            Vec::new(),
         );
     }
 
@@ -829,7 +835,6 @@ fn test_empty_secret_tree_store() {
         0,
         MessageSecrets::random(ciphersuite, provider.crypto(), LeafNodeIndex::new(0))
             .with_timestamp(SystemTime::now()),
-        Vec::new(),
     );
 
     // Make sure we cannot access the message secrets we just stored
@@ -839,7 +844,7 @@ fn test_empty_secret_tree_store() {
 /// The past epochs the group can still read, oldest first.
 fn retained_epochs(group: &MlsGroup) -> Vec<u64> {
     (0..group.epoch().as_u64())
-        .filter(|epoch| group.message_secrets_and_leaves((*epoch).into()).is_ok())
+        .filter(|epoch| group.message_secrets_for_epoch((*epoch).into()).is_ok())
         .collect()
 }
 
@@ -913,4 +918,286 @@ fn rotated_store_is_normalized_on_load<Provider: OpenMlsProvider>(ciphersuite: C
         .merge_pending_commit(&provider)
         .expect("error merging commit");
     assert_eq!(retained_epochs(&group), [1, 2]);
+}
+
+/// A member that joined Alice's group in `with_replaced_member`.
+struct Joiner<Provider> {
+    provider: Provider,
+    signer: SignatureKeyPair,
+    group: MlsGroup,
+}
+
+fn join<Provider: OpenMlsProvider + Default>(
+    ciphersuite: Ciphersuite,
+    name: &[u8],
+    alice: (&Provider, &impl Signer, &mut MlsGroup),
+    replaces: Option<LeafNodeIndex>,
+) -> Joiner<Provider> {
+    let (alice_provider, alice_signer, alice_group) = alice;
+    let provider = Provider::default();
+    let credential =
+        generate_credential_with_key(name.to_vec(), ciphersuite.signature_algorithm(), &provider);
+    let key_package = KeyPackage::builder()
+        .build(
+            ciphersuite,
+            &provider,
+            &credential.signer,
+            credential.credential_with_key,
+        )
+        .expect("error building key package");
+    let (_, welcome, _) = alice_group
+        .commit_builder()
+        .propose_removals(replaces)
+        .propose_adds([key_package.key_package().clone()])
+        .load_psks(alice_provider.storage())
+        .expect("error loading psks")
+        .build(alice_provider.crypto(), alice_signer, |_| true)
+        .expect("error building commit")
+        .stage_commit(alice_provider)
+        .expect("error staging commit")
+        .into_messages();
+    alice_group
+        .merge_pending_commit(alice_provider)
+        .expect("error merging commit");
+    let group = StagedWelcome::new_from_welcome(
+        &provider,
+        &MlsGroupJoinConfig::default(),
+        welcome
+            .expect("no welcome")
+            .into_welcome()
+            .expect("not a welcome"),
+        Some(alice_group.export_ratchet_tree().into()),
+    )
+    .expect("error staging welcome")
+    .into_group(&provider)
+    .expect("error joining");
+    Joiner {
+        provider,
+        signer: credential.signer,
+        group,
+    }
+}
+
+fn sender_of<Provider: OpenMlsProvider>(
+    group: &mut MlsGroup,
+    provider: &Provider,
+    message: MlsMessageOut,
+) -> Vec<u8> {
+    let processed = group
+        .process_message(
+            provider,
+            message.into_protocol_message().expect("not a message"),
+        )
+        .expect("error processing message");
+    assert!(matches!(
+        processed.content(),
+        ProcessedMessageContent::ApplicationMessage(_)
+    ));
+    BasicCredential::try_from(processed.credential().clone())
+        .expect("not a basic credential")
+        .identity()
+        .to_vec()
+}
+
+/// Bob sends a message and is replaced by Carol, who gets his leaf. Both are
+/// credited with their own messages, also after loading the group.
+#[openmls_test::openmls_test]
+fn past_members_after_leaf_reuse<Provider: OpenMlsProvider>(ciphersuite: Ciphersuite) {
+    let policy = PastEpochDeletionPolicy::MaxEpochs(3);
+    let (provider, signer, mut alice) = setup::<Provider>(ciphersuite, policy.clone());
+    let mut bob = join(ciphersuite, b"Bob", (&provider, &signer, &mut alice), None);
+    let from_bob: Vec<_> = (0..2)
+        .map(|_| {
+            bob.group
+                .create_message(&bob.provider, &bob.signer, b"hi")
+                .expect("error creating message")
+        })
+        .collect();
+
+    let leaf = bob.group.own_leaf_index();
+    let mut carol = join(
+        ciphersuite,
+        b"Carol",
+        (&provider, &signer, &mut alice),
+        Some(leaf),
+    );
+    assert_eq!(carol.group.own_leaf_index(), leaf);
+    let from_carol = carol
+        .group
+        .create_message(&carol.provider, &carol.signer, b"hi")
+        .expect("error creating message");
+    apply_and_merge_commits(1, &provider, &signer, &mut alice, policy.clone());
+
+    let [first, second] = from_bob.try_into().expect("two messages");
+    assert_eq!(sender_of(&mut alice, &provider, first), b"Bob");
+    let mut alice = MlsGroup::load(provider.storage(), alice.group_id())
+        .expect("error loading group")
+        .expect("no group for id");
+    assert_eq!(sender_of(&mut alice, &provider, second), b"Bob");
+    assert_eq!(sender_of(&mut alice, &provider, from_carol), b"Carol");
+
+    // The leaf was blank before Bob joined, and Bob is forgotten along with
+    // the last epoch he was in.
+    let store = alice.message_secrets_store();
+    let member = |epoch| {
+        let current = alice.public_group().treesync().leaf(leaf);
+        store.past_member(epoch, leaf, current.map(CredentialWithKey::from))
+    };
+    assert_eq!(store.past_epochs(), [0, 1, 2]);
+    assert!(member(1).is_some_and(|m| m.credential == BasicCredential::new(b"Bob".into()).into()));
+    assert!(member(2).is_some_and(|m| m.credential == BasicCredential::new(b"Carol".into()).into()));
+    assert!(member(0).is_none());
+    assert_eq!(store.num_former_members(), 2);
+    apply_and_merge_commits(3, &provider, &signer, &mut alice, policy);
+    assert_eq!(alice.message_secrets_store().past_epochs(), [3, 4, 5]);
+    assert_eq!(alice.message_secrets_store().num_former_members(), 0);
+}
+
+/// Updating an encryption key changes nothing that a past epoch needs.
+#[openmls_test::openmls_test]
+fn refresh_stores_no_members<Provider: OpenMlsProvider>(ciphersuite: Ciphersuite) {
+    let policy = PastEpochDeletionPolicy::KeepAll;
+    let (provider, signer, mut alice) = setup::<Provider>(ciphersuite, policy);
+    for _ in 0..3 {
+        alice
+            .self_update(&provider, &signer, LeafNodeParameters::default())
+            .expect("error updating");
+        alice
+            .merge_pending_commit(&provider)
+            .expect("error merging commit");
+    }
+    assert_eq!(alice.message_secrets_store().num_past_epoch_trees(), 3);
+    assert_eq!(alice.message_secrets_store().num_former_members(), 0);
+}
+
+/// An unread past epoch holds one secret for each level of the tree, and
+/// nothing for each member.
+#[openmls_test::openmls_test]
+fn past_epoch_size_grows_with_tree_depth<Provider: OpenMlsProvider>(ciphersuite: Ciphersuite) {
+    let policy = PastEpochDeletionPolicy::KeepAll;
+    let (provider, signer, mut alice) = setup::<Provider>(ciphersuite, policy.clone());
+    let mut growth = |joiners: usize| {
+        for _ in 0..joiners {
+            join(ciphersuite, b"Bob", (&provider, &signer, &mut alice), None);
+        }
+        let size = |group: &MlsGroup| {
+            postcard::to_allocvec(group.message_secrets_store())
+                .expect("error serializing")
+                .len()
+        };
+        let before = size(&alice);
+        apply_and_merge_commits(1, &provider, &signer, &mut alice, policy.clone());
+        size(&alice) - before
+    };
+    // From 2 to 16 members adds three levels.
+    assert!(growth(1) + 3 * 48 >= growth(14));
+}
+
+/// Data with the full member list of every epoch is still readable, in formats
+/// that describe themselves and in formats that don't.
+#[openmls_test::openmls_test]
+fn earlier_storage_format_is_readable<Provider: OpenMlsProvider>(ciphersuite: Ciphersuite) {
+    fn json(value: &impl serde::Serialize) -> Vec<u8> {
+        serde_json::to_vec(value).expect("error serializing")
+    }
+    fn cbor(value: &impl serde::Serialize) -> Vec<u8> {
+        let mut out = Vec::new();
+        ciborium::into_writer(value, &mut out).expect("error serializing");
+        out
+    }
+    fn postcard(value: &impl serde::Serialize) -> Vec<u8> {
+        postcard::to_allocvec(value).expect("error serializing")
+    }
+
+    let policy = PastEpochDeletionPolicy::MaxEpochs(5);
+    let (provider, signer, mut alice) = setup::<Provider>(ciphersuite, policy.clone());
+    let mut leaves: Vec<Vec<Member>> = vec![alice.members().collect()];
+    let mut bob = join(ciphersuite, b"Bob", (&provider, &signer, &mut alice), None);
+    leaves.push(alice.members().collect());
+    let from_bob = bob
+        .group
+        .create_message(&bob.provider, &bob.signer, b"hi")
+        .expect("error creating message");
+    let leaf = bob.group.own_leaf_index();
+    join(
+        ciphersuite,
+        b"Carol",
+        (&provider, &signer, &mut alice),
+        Some(leaf),
+    );
+
+    let store = alice.message_secrets_store().clone();
+    let earlier = store.as_earlier_version(&leaves);
+    let read = |name: &str, bytes: &[u8]| -> MessageSecretsStore {
+        match name {
+            "json" => serde_json::from_slice(bytes).expect("error deserializing"),
+            "cbor" => ciborium::from_reader(bytes).expect("error deserializing"),
+            _ => postcard::from_bytes(bytes).expect("error deserializing"),
+        }
+    };
+    for (name, old, new) in [
+        ("json", json(&earlier), json(&store)),
+        ("cbor", cbor(&earlier), cbor(&store)),
+        ("postcard", postcard(&earlier), postcard(&store)),
+    ] {
+        assert!(read(name, &new) == store, "{name}");
+
+        let mut old = read(name, &old);
+        assert_eq!(old.max_epochs, 5);
+        for (epoch, leaves) in leaves.iter().enumerate() {
+            for index in 0..3 {
+                let index = LeafNodeIndex::new(index);
+                let expected = leaves.iter().find(|m| m.index == index);
+                // The current member must not be used for these epochs.
+                let current = alice.public_group().treesync().leaf(index);
+                let found =
+                    old.past_member(epoch as u64, index, current.map(CredentialWithKey::from));
+                assert!(found == expected.map(CredentialWithKey::from), "{name}");
+            }
+        }
+
+        // It stays readable once it has been written again.
+        let again = match name {
+            "cbor" => cbor(&old),
+            "postcard" => postcard(&old),
+            _ => json(&old),
+        };
+        assert!(read(name, &again) == old, "{name}");
+        old.resize(&PastEpochDeletionPolicy::MaxEpochs(1));
+        assert_eq!(old.past_epochs(), [1]);
+    }
+
+    // A storage provider may return the fields in any order.
+    for bytes in [json(&earlier), json(&store)] {
+        let value: serde_json::Value = serde_json::from_slice(&bytes).expect("not json");
+        let fields = value.as_object().expect("not an object");
+        assert_eq!(fields.len(), 3);
+        let fields: Vec<_> = fields.iter().map(|(k, v)| format!("\"{k}\":{v}")).collect();
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let object = format!("{{{}}}", order.map(|i| fields[i].as_str()).join(","));
+            assert!(
+                read("json", object.as_bytes()) == read("json", &bytes),
+                "{order:?}"
+            );
+        }
+    }
+
+    // A group stored by an earlier version carries on.
+    let store = read("postcard", &postcard(&earlier));
+    provider
+        .storage()
+        .write_message_secrets(alice.group_id(), &store)
+        .expect("error writing message secrets");
+    let mut alice = MlsGroup::load(provider.storage(), alice.group_id())
+        .expect("error loading group")
+        .expect("no group for id");
+    apply_and_merge_commits(1, &provider, &signer, &mut alice, policy);
+    assert_eq!(sender_of(&mut alice, &provider, from_bob), b"Bob");
 }

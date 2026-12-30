@@ -74,10 +74,13 @@ impl PublicGroup {
                 // The message is from a past epoch, look up the member in the
                 // past secrets store based on the epoch and sender's leaf
                 // index.
-                store
-                    .leaves_for_epoch(message_epoch)
-                    .get(&leaf_node_index)
-                    .map(|&member| CredentialWithKey::from(member))
+                store.past_member(
+                    message_epoch,
+                    leaf_node_index,
+                    self.treesync()
+                        .leaf(leaf_node_index)
+                        .map(CredentialWithKey::from),
+                )
             } else {
                 None
             }

@@ -284,6 +284,15 @@ impl StagedPublicGroupDiff {
         &self.confirmation_tag
     }
 
+    /// Returns an iterator over the non-blank leaves after a merge with the
+    /// diff, ordered by index.
+    pub(crate) fn full_leaves<'a>(
+        &'a self,
+        original_tree: &'a TreeSync,
+    ) -> impl Iterator<Item = (LeafNodeIndex, &'a LeafNode)> {
+        self.staged_diff.full_leaves(original_tree.tree())
+    }
+
     /// Export the staged [`RatchetTree`]
     pub(crate) fn export_ratchet_tree(
         &self,

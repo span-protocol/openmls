@@ -68,7 +68,6 @@ fn test_storage_compatibility() {
             alice_group.epoch(),
             MessageSecrets::random(ciphersuite, alice_provider.crypto(), LeafNodeIndex::new(0))
                 .with_timestamp(std::time::SystemTime::now()),
-            Vec::new(),
         );
 
         // ensure that the store matches the result of serializing/deserializing it

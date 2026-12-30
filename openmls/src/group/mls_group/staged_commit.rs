@@ -784,8 +784,6 @@ impl MlsGroup {
             StagedCommitState::GroupMember(state) => {
                 // Save the past epoch
                 let past_epoch = self.context().epoch();
-                // Get all the full leaves
-                let leaves = self.public_group().members().collect();
                 // Merge the staged commit into the group state and store the secret tree from the
                 // previous epoch in the message secrets store.
                 self.group_epoch_secrets = state.group_epoch_secrets;
@@ -794,10 +792,13 @@ impl MlsGroup {
                 let old_message_secrets = self
                     .message_secrets_store
                     .replace_current_message_secrets(state.message_secrets);
-                self.message_secrets_store.add_past_epoch_tree(
+                self.message_secrets_store
+                    .add_past_epoch_tree(past_epoch, old_message_secrets);
+                let tree = self.public_group.treesync();
+                self.message_secrets_store.record_changes(
                     past_epoch,
-                    old_message_secrets,
-                    leaves,
+                    tree.full_leaves(),
+                    state.staged_diff.full_leaves(tree),
                 );
 
                 self.public_group.merge_diff(state.staged_diff);

@@ -2245,6 +2245,7 @@ name = "openmls"
 version = "0.10.0-rc.1"
 dependencies = [
  "base64 0.23.1",
+ "ciborium",
  "clap",
  "criterion",
  "flate2",
@@ -2262,6 +2263,7 @@ dependencies = [
  "openmls_sqlite_storage",
  "openmls_test",
  "openmls_traits",
+ "postcard",
  "pretty_env_logger",
  "rand",
  "rayon",
