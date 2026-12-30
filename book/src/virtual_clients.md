@@ -435,6 +435,13 @@ receiving side, the same as a skipped-generation key. It is cleaned up by
 generation, or by
 aging out under bounded retention.
 
+A client that has not processed all of its siblings' messages can be many
+generations behind. If the Delivery Service reports the next unused generation,
+call `skip_application_generations` to move there instead of encrypting once for
+each used generation. It still derives every key it skips, and skips no further
+than the group's maximum forward distance. The skipped keys are kept for
+decrypting the siblings' messages, within the group's out-of-order tolerance.
+
 On the receiving side, `process_message` inverts the reuse guard PRP and
 recovers the sender's leaf index in the emulation group, so the application can
 attribute the message to a specific emulator client:

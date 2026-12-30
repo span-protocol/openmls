@@ -202,6 +202,54 @@ impl MlsGroup {
         })
     }
 
+    /// Skips ahead so that the next application message in the current epoch
+    /// uses `generation`, or a later one if the ratchet is already past it.
+    ///
+    /// Use this when the DS reports that sibling emulator clients have already
+    /// used earlier generations, instead of encrypting once for each of them.
+    /// The skipped secrets are kept for decrypting the siblings' messages,
+    /// within the group's `out_of_order_tolerance`.
+    ///
+    /// The cost grows with the number of generations skipped. Nothing is
+    /// stored if there are none to skip.
+    ///
+    /// Fails with [`SecretTreeError::TooDistantInTheFuture`] if this skips more
+    /// than the group's `maximum_forward_distance`. If storing fails, this
+    /// instance is ahead of the storage. Load the group again before using it.
+    #[cfg(feature = "virtual-clients-draft")]
+    #[openmls_traits::maybe_async]
+    pub async fn skip_application_generations<Provider: OpenMlsProvider>(
+        &mut self,
+        provider: &Provider,
+        generation: u32,
+    ) -> Result<(), CreateMessageError<Provider::StorageError>> {
+        if !self.is_active() {
+            return Err(MlsGroupStateError::UseAfterEviction.into());
+        }
+        let ciphersuite = self.ciphersuite();
+        let configuration = *self.configuration().sender_ratchet_configuration();
+        let moved = self
+            .message_secrets_store
+            .message_secrets_mut()
+            .secret_tree_mut()
+            .skip_own_generations(
+                ciphersuite,
+                provider.crypto(),
+                SecretType::ApplicationSecret,
+                generation,
+                &configuration,
+            )
+            .map_err(MessageEncryptionError::SecretTreeError)?;
+        if !moved {
+            return Ok(());
+        }
+        provider
+            .storage()
+            .write_message_secrets(self.group_id(), &self.message_secrets_store)
+            .await
+            .map_err(CreateMessageError::StorageError)
+    }
+
     /// Deletes the retained own secret of the given `secret_type` created at
     /// (`epoch`, `generation`). A confirm call deletes exactly the secret its
     /// corresponding create call retained, or nothing.
